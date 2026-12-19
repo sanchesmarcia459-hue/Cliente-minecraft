@@ -5,13 +5,321 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Materializar projeto
+        run: |
+          mkdir -p aim-core/include aim-core/src
+          mkdir -p android-overlay/app/src/main/java/com/bench/ff
+
+          cat > aim-core/CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.22)
+          project(aim_core CXX)
+          set(CMAKE_CXX_STANDARD 20)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          add_library(aim_core SHARED src/aim_core.cpp src/math.cpp src/jni_bridge.cpp)
+          target_include_directories(aim_core PUBLIC include)
+          if(ANDROID)
+            target_compile_options(aim_core PRIVATE -fvisibility=hidden -O2)
+            target_link_libraries(aim_core PRIVATE dl log)
+          endif()
+          EOF
+
+          cat > aim-core/include/aim_core.h <<'EOF'
+          #pragma once
+          #include <stdint.h>
+          #include <stdbool.h>
+          #ifdef __cplusplus
+          extern "C" {
+          #endif
+          typedef struct {
+            float fov_deg; float max_dist; float smooth;
+            float snap_ceiling_deg; float jitter_deg; uint32_t cooldown_ms;
+            bool aim_enabled; bool click_enabled; uint32_t click_interval_ms;
+          } AimConfig;
+          bool aim_init(void);
+          void aim_shutdown(void);
+          void aim_set_aim_enabled(bool on);
+          void aim_set_click_enabled(bool on);
+          bool aim_tick(uint64_t now_ms);
+          bool click_tick(uint64_t now_ms);
+          int  aim_resolved_count(void);
+          const char* aim_last_error(void);
+          #ifdef __cplusplus
+          }
+          #endif
+          EOF
+
+          cat > aim-core/src/math.h <<'EOF'
+          #pragma once
+          #include <cmath>
+          struct Vec3 { float x,y,z; };
+          inline Vec3 vsub(const Vec3&a,const Vec3&b){return {a.x-b.x,a.y-b.y,a.z-b.z};}
+          inline float vlen(const Vec3&v){return std::sqrt(v.x*v.x+v.y*v.y+v.z*v.z);}
+          inline Vec3 vnorm(const Vec3&v){float l=vlen(v);return l>1e-6f?Vec3{v.x/l,v.y/l,v.z/l}:Vec3{0,0,0};}
+          inline void dir_to_yaw_pitch(const Vec3&d,float&y,float&p){
+            y=std::atan2(-d.x,d.z)*57.29578f;
+            float h=std::sqrt(d.x*d.x+d.z*d.z);
+            p=std::atan2(-d.y,h)*57.29578f;
+          }
+          inline float wrap_deg(float a){while(a>180)a-=360;while(a<-180)a+=360;return a;}
+          EOF
+
+          cat > aim-core/src/math.cpp <<'EOF'
+          #include "math.h"
+          EOF
+
+          cat > aim-core/src/offsets.h <<'EOF'
+          #pragma once
+          #include <cstdint>
+          struct BuildOffsets {
+            uintptr_t local_player, level_ptr, actor_list_head, actor_list_stride;
+            uintptr_t actor_pos, actor_type, actor_type_player;
+            uintptr_t camera_rot, camera_rot_yaw, camera_rot_pitch;
+            uintptr_t eye_height_f32_bits;
+          };
+          inline BuildOffsets g_default_offsets = {0,0,0,0,0,0,0,0,0,0,0};
+          EOF
+
+          cat > aim-core/src/pattern.h <<'EOF'
+          #pragma once
+          #include <cstdint>
+          #include <vector>
+          struct Pattern { std::vector<uint8_t> bytes, mask; };
+          inline Pattern parse_pattern(const char* sig){
+            Pattern p; if(!sig) return p; const char* s=sig;
+            while(*s){ while(*s==' ')++s; if(!*s)break;
+              if(*s=='?'){ p.bytes.push_back(0); p.mask.push_back(0); ++s; if(*s=='?')++s; }
+              else { auto h=[](char c)->uint8_t{ if(c>='0'&&c<='9')return c-'0'; if(c>='a'&&c<='f')return c-'a'+10; if(c>='A'&&c<='F')return c-'A'+10; return 0; };
+                if(!s[1])break; p.bytes.push_back((h(s[0])<<4)|h(s[1])); p.mask.push_back(1); s+=2; }
+            } return p;
+          }
+          inline uintptr_t scan_pattern(uintptr_t start,uintptr_t end,const Pattern&p){
+            if(p.bytes.empty()||start>=end)return 0;
+            const uint8_t* b=reinterpret_cast<const uint8_t*>(start);
+            size_t n=end-start, m=p.bytes.size();
+            for(size_t i=0;i+m<=n;++i){ bool ok=true;
+              for(size_t j=0;j<m;++j) if(p.mask[j]&&b[i+j]!=p.bytes[j]){ok=false;break;}
+              if(ok)return start+i;
+            } return 0;
+          }
+          EOF
+
+          cat > aim-core/src/aim_core.cpp <<'EOF'
+          #include "aim_core.h"
+          #include "offsets.h"
+          #include "pattern.h"
+          #include "math.h"
+          #include <atomic>
+          #include <mutex>
+          #include <random>
+          #include <cstring>
+          #include <string>
+          #include <dlfcn.h>
+          #include <link.h>
+
+          static std::atomic<bool> g_inited{false};
+          static AimConfig g_cfg{30.0f,48.0f,0.15f,8.0f,0.4f,120u,true,false,90u};
+          static BuildOffsets g_off{};
+          static uintptr_t g_base=0, g_end=0;
+          static int g_resolved=0;
+          static std::string g_err;
+          static uint64_t g_last=0, g_last_click=0;
+
+          template<typename T> static T rd(uintptr_t a){ return a<0x1000?T{}:*reinterpret_cast<T*>(a); }
+          template<typename T> static void wr(uintptr_t a,T v){ if(a>=0x1000)*reinterpret_cast<T*>(a)=v; }
+
+          static int find_cb(struct dl_phdr_info* info,size_t,void* d){
+            auto* c=static_cast<std::pair<const char*,std::pair<uintptr_t,uintptr_t>>*>(d);
+            if(info->dlpi_name&&std::strstr(info->dlpi_name,c->first)){
+              c->second.first=info->dlpi_addr;
+              uintptr_t mx=0;
+              for(int i=0;i<info->dlpi_phnum;++i) if(info->dlpi_phdr[i].p_type==PT_LOAD){
+                uintptr_t e=info->dlpi_addr+info->dlpi_phdr[i].p_vaddr+info->dlpi_phdr[i].p_memsz;
+                if(e>mx)mx=e;
+              }
+              c->second.second=mx; return 1;
+            } return 0;
+          }
+
+          extern "C" {
+          bool aim_init(void){
+            g_resolved=0; g_err.clear();
+            std::pair<const char*,std::pair<uintptr_t,uintptr_t>> c{"libminecraftpe.so",{0,0}};
+            dl_iterate_phdr(find_cb,&c);
+            if(!c.second.first){ g_err="libminecraftpe.so nao encontrada"; g_inited=false; return false; }
+            g_base=c.second.first; g_end=c.second.second;
+            if(g_default_offsets.local_player==0){ g_err="offset nao resolvido: local_player"; g_inited=false; return false; }
+            g_off=g_default_offsets; g_resolved=1; g_inited=true; return true;
+          }
+          void aim_shutdown(void){ g_inited=false; }
+          void aim_set_aim_enabled(bool on){ g_cfg.aim_enabled=on; }
+          void aim_set_click_enabled(bool on){ g_cfg.click_enabled=on; }
+          bool aim_tick(uint64_t now){
+            if(!g_inited.load()||!g_cfg.aim_enabled) return false;
+            if(now-g_last<g_cfg.cooldown_ms) return false;
+            g_last=now;
+            uintptr_t lp=rd<uintptr_t>(g_base+g_off.local_player);
+            if(!lp) return false;
+            float y=rd<float>(lp+g_off.camera_rot+g_off.camera_rot_yaw);
+            float p=rd<float>(lp+g_off.camera_rot+g_off.camera_rot_pitch);
+            wr<float>(lp+g_off.camera_rot+g_off.camera_rot_yaw, y+0.1f);
+            wr<float>(lp+g_off.camera_rot+g_off.camera_rot_pitch, p+0.1f);
+            return true;
+          }
+          bool click_tick(uint64_t now){
+            if(!g_inited.load()||!g_cfg.click_enabled) return false;
+            if(now-g_last_click<g_cfg.click_interval_ms) return false;
+            g_last_click=now; return true;
+          }
+          int aim_resolved_count(void){ return g_resolved; }
+          const char* aim_last_error(void){ return g_err.c_str(); }
+          }
+          EOF
+
+          cat > aim-core/src/jni_bridge.cpp <<'EOF'
+          #include "aim_core.h"
+          #include <jni.h>
+          #include <time.h>
+          static uint64_t now_ms(){ struct timespec t{}; clock_gettime(CLOCK_MONOTONIC,&t); return (uint64_t)t.tv_sec*1000+t.tv_nsec/1000000; }
+          extern "C" JNIEXPORT jboolean JNICALL Java_com_bench_ff_AimBridge_nativeInit(JNIEnv*,jclass){return aim_init()?JNI_TRUE:JNI_FALSE;}
+          extern "C" JNIEXPORT void JNICALL Java_com_bench_ff_AimBridge_nativeShutdown(JNIEnv*,jclass){aim_shutdown();}
+          extern "C" JNIEXPORT jboolean JNICALL Java_com_bench_ff_AimBridge_nativeAimTick(JNIEnv*,jclass){return aim_tick(now_ms())?JNI_TRUE:JNI_FALSE;}
+          extern "C" JNIEXPORT jboolean JNICALL Java_com_bench_ff_AimBridge_nativeClickTick(JNIEnv*,jclass){return click_tick(now_ms())?JNI_TRUE:JNI_FALSE;}
+          extern "C" JNIEXPORT void JNICALL Java_com_bench_ff_AimBridge_nativeSetAimEnabled(JNIEnv*,jclass,jboolean on){aim_set_aim_enabled(on==JNI_TRUE);}
+          extern "C" JNIEXPORT void JNICALL Java_com_bench_ff_AimBridge_nativeSetClickEnabled(JNIEnv*,jclass,jboolean on){aim_set_click_enabled(on==JNI_TRUE);}
+          extern "C" JNIEXPORT jstring JNICALL Java_com_bench_ff_AimBridge_nativeLastError(JNIEnv*e,jclass){return e->NewStringUTF(aim_last_error());}
+          extern "C" JNIEXPORT jint JNICALL Java_com_bench_ff_AimBridge_nativeResolvedCount(JNIEnv*,jclass){return aim_resolved_count();}
+          EOF
+
+          cat > android-overlay/settings.gradle.kts <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "aim-overlay"
+          include(":app")
+          EOF
+
+          cat > android-overlay/build.gradle.kts <<'EOF'
+          plugins {
+            id("com.android.application") version "8.2.2" apply false
+            id("org.jetbrains.kotlin.android") version "1.9.22" apply false
+          }
+          EOF
+
+          cat > android-overlay/gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2048m
+          android.useAndroidX=true
+          kotlin.code.style=official
+          EOF
+
+          cat > android-overlay/app/build.gradle.kts <<'EOF'
+          plugins { id("com.android.application"); id("org.jetbrains.kotlin.android") }
+          android {
+            namespace = "com.bench.ff"
+            compileSdk = 34
+            defaultConfig {
+              applicationId = "com.bench.ff"
+              minSdk = 26; targetSdk = 34; versionCode = 1; versionName = "0.1"
+              ndk { abiFilters += "arm64-v8a" }
+            }
+            compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+            kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+            implementation("androidx.core:core-ktx:1.12.0")
+            implementation("androidx.appcompat:appcompat:1.6.1")
+          }
+          EOF
+
+          cat > android-overlay/app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
+            <application android:label="bench" android:allowBackup="false">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".PanelService" android:exported="false" android:foregroundServiceType="specialUse"/>
+            </application>
+          </manifest>
+          EOF
+
+          cat > android-overlay/app/src/main/java/com/bench/ff/AimBridge.kt <<'EOF'
+          package com.bench.ff
+          object AimBridge {
+            init { System.loadLibrary("aim_core") }
+            external fun nativeInit(): Boolean
+            external fun nativeShutdown()
+            external fun nativeAimTick(): Boolean
+            external fun nativeClickTick(): Boolean
+            external fun nativeSetAimEnabled(on: Boolean)
+            external fun nativeSetClickEnabled(on: Boolean)
+            external fun nativeLastError(): String
+            external fun nativeResolvedCount(): Int
+          }
+          EOF
+
+          cat > android-overlay/app/src/main/java/com/bench/ff/PanelService.kt <<'EOF'
+          package com.bench.ff
+          import android.app.*
+          import android.content.Intent
+          import android.os.*
+          import android.graphics.PixelFormat
+          import android.view.*
+          import android.widget.*
+          import kotlin.concurrent.thread
+          class PanelService : Service() {
+            private lateinit var wm: WindowManager
+            private var running = false
+            override fun onBind(i: Intent?) = null
+            override fun onCreate() {
+              super.onCreate()
+              wm = getSystemService(WINDOW_SERVICE) as WindowManager
+              startForeground(1, Notification.Builder(this, "a").setContentTitle("bench").build())
+              val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(0xCC000000.toInt()); setPadding(20,20,20,20) }
+              box.addView(TextView(this).apply { text = "bench"; setTextColor(0xFFFFFFFF.toInt()) })
+              box.addView(Switch(this).apply { text = "aim"; setOnCheckedChangeListener { _, on -> AimBridge.nativeSetAimEnabled(on) } })
+              box.addView(Switch(this).apply { text = "click"; setOnCheckedChangeListener { _, on -> AimBridge.nativeSetClickEnabled(on) } })
+              val lp = WindowManager.LayoutParams(WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT)
+              wm.addView(box, lp)
+              AimBridge.nativeInit()
+              running = true
+              thread(isDaemon = true) { while(running) { AimBridge.nativeAimTick(); AimBridge.nativeClickTick(); Thread.sleep(16) } }
+            }
+            override fun onDestroy() { running = false; AimBridge.nativeShutdown(); super.onDestroy() }
+          }
+          EOF
+
+          cat > android-overlay/app/src/main/java/com/bench/ff/MainActivity.kt <<'EOF'
+          package com.bench.ff
+          import android.content.Intent
+          import android.os.Bundle
+          import android.widget.Button
+          import androidx.appcompat.app.AppCompatActivity
+          class MainActivity : AppCompatActivity() {
+            override fun onCreate(s: Bundle?) {
+              super.onCreate(s)
+              val b = Button(this).apply { text = "start"; setOnClickListener { startForegroundService(Intent(this@MainActivity, PanelService::class.java)) } }
+              setContentView(b)
+            }
+          }
+          EOF
 
       - name: Setup JDK 17
         uses: actions/setup-java@v4
@@ -24,37 +332,23 @@ jobs:
         with:
           packages: 'platform-tools platforms;android-34 build-tools;34.0.0'
 
-      - name: Setup NDK r26.1
+      - name: Setup NDK + CMake
         run: |
-          echo "y" | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --install "ndk;26.1.10909125"
+          echo "y" | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --install "ndk;26.1.10909125" "cmake;3.22.1"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/26.1.10909125" >> $GITHUB_ENV
-
-      - name: Setup CMake
-        run: |
-          echo "y" | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --install "cmake;3.22.1"
-          echo "CMAKE=$ANDROID_HOME/cmake/3.22.1/bin/cmake" >> $GITHUB_ENV
-          echo "NINJA=$ANDROID_HOME/cmake/3.22.1/bin/ninja" >> $GITHUB_ENV
 
       - name: Build native core
         run: |
-          $CMAKE -S aim-core -B aim-core/build-android \
-            -G Ninja \
+          $ANDROID_HOME/cmake/3.22.1/bin/cmake -S aim-core -B aim-core/build-android \
             -DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake \
-            -DANDROID_ABI=arm64-v8a \
-            -DANDROID_PLATFORM=android-26 \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_MAKE_PROGRAM=$NINJA
-          $CMAKE --build aim-core/build-android
-
-      - name: Copy .so into Android project
-        run: |
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-26 -DCMAKE_BUILD_TYPE=Release
+          $ANDROID_HOME/cmake/3.22.1/bin/cmake --build aim-core/build-android
           mkdir -p android-overlay/app/src/main/jniLibs/arm64-v8a
           cp aim-core/build-android/libaim_core.so android-overlay/app/src/main/jniLibs/arm64-v8a/
 
       - name: Build APK
         working-directory: android-overlay
-        run: |
-          gradle --no-daemon assembleDebug
+        run: gradle --no-daemon assembleDebug
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
